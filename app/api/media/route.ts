@@ -1,94 +1,76 @@
 import { withBust } from "@/lib/withBust";
 import { NextRequest, NextResponse } from "next/server";
-import { mkdir, writeFile } from "fs/promises";
-import path from "path";
-import crypto from "crypto";
-import { requireStaff } from "@/lib/guard";
+import { z } from "zod";
+import { connectDB } from "@/lib/mongodb";
+import Media from "@/models/Media";
+import { requireStaff, requireAuth } from "@/lib/guard";
+import { getScope, arenaFilter, arenaForCreate } from "@/lib/arenaScope";
+import mongoose from "mongoose";
+import { youtubeId } from "@/lib/youtube";
+import { zodMessage } from "@/lib/validation";
 
-export const runtime = "nodejs";
+const createSchema = z.object({
+  type: z.enum(["image", "video"]),
+  source: z.enum(["upload", "youtube"]).default("upload"),
+  url: z.string().url().or(z.string().startsWith("/uploads/")),
+  thumbnailUrl: z.string().optional(),
+  publicId: z.string().optional(),
+  title: z.string().max(120).optional(),
+  album: z.string().default("Matches"),
+  tournament: z.string().optional(),
+  featured: z.boolean().default(false),
+  mainPage: z.boolean().optional(), // super admin: show on the main (club-wide) gallery instead of one arena
+});
 
-const ALLOWED: Record<string, string> = {
-  "image/jpeg": ".jpg",
-  "image/png": ".png",
-  "image/webp": ".webp",
-  "image/gif": ".gif",
-  "video/mp4": ".mp4",
-  "video/webm": ".webm",
-  "video/quicktime": ".mov",
-};
-
-// Vercel request bodies are capped at ~4.5MB. Bigger files (videos) must go
-// straight from the browser to Cloudinary via /api/media/sign.
-const SERVERLESS_MAX = 4 * 1024 * 1024;
-
-async function uploadToCloudinary(file: File, isVideo: boolean) {
-  const cloud = process.env.CLOUDINARY_CLOUD_NAME!;
-  const key = process.env.CLOUDINARY_API_KEY!;
-  const secret = process.env.CLOUDINARY_API_SECRET!;
-  const timestamp = Math.floor(Date.now() / 1000);
-  const folder = "cricket-club";
-  const signature = crypto
-    .createHash("sha1")
-    .update(`folder=${folder}&timestamp=${timestamp}${secret}`)
-    .digest("hex");
-
-  const fd = new FormData();
-  fd.append("file", file);
-  fd.append("api_key", key);
-  fd.append("timestamp", String(timestamp));
-  fd.append("folder", folder);
-  fd.append("signature", signature);
-
-  const res = await fetch(
-    `https://api.cloudinary.com/v1_1/${cloud}/${isVideo ? "video" : "image"}/upload`,
-    { method: "POST", body: fd }
-  );
-  const data: any = await res.json().catch(() => ({}));
-  if (!res.ok || !data.secure_url) {
-    throw new Error(data?.error?.message || "Cloudinary rejected the upload.");
+// Public: anyone can view the gallery.
+export async function GET(req: NextRequest) {
+  const sp = req.nextUrl.searchParams;
+  const filter: Record<string, unknown> = {};
+  if (sp.get("album")) filter.album = sp.get("album");
+  if (sp.get("type")) filter.type = sp.get("type");
+  if (sp.get("tournament")) filter.tournament = sp.get("tournament");
+  // public: ?arena=<id> shows one arena's gallery. The dashboard asks with ?scope=1 and sees only its own arena.
+  if (sp.get("scope") === "1") {
+    const guard = requireStaff();
+    if ("error" in guard) return guard.error;
+    Object.assign(filter, arenaFilter(await getScope(guard.auth)));
+  } else if (sp.get("arena") && mongoose.isValidObjectId(sp.get("arena"))) {
+    filter.arena = sp.get("arena");
   }
-  return data.secure_url as string;
+
+  await connectDB();
+  const media = await Media.find(filter).sort({ createdAt: -1 }).limit(Number(sp.get("limit")) || 200);
+  return NextResponse.json({ media });
 }
 
 async function _POST(req: NextRequest) {
-  try {
-    const guard = requireStaff();
-    if ("error" in guard) return guard.error;
+  const guard = requireStaff();
+  if ("error" in guard) return guard.error;
 
-    const form = await req.formData();
-    const file = form.get("file");
-    if (!(file instanceof File)) return NextResponse.json({ error: "No file received." }, { status: 400 });
-
-    const ext = ALLOWED[file.type];
-    if (!ext) return NextResponse.json({ error: "Unsupported file type." }, { status: 400 });
-    if (file.size > 200 * 1024 * 1024) return NextResponse.json({ error: "File is too large (200MB max)." }, { status: 400 });
-
-    const type = file.type.startsWith("video/") ? "video" : "image";
-    const hasCloudinary = !!(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET);
-
-    // Production / Cloudinary configured: store there, never on disk.
-    if (hasCloudinary) {
-      if (process.env.VERCEL && file.size > SERVERLESS_MAX) {
-        return NextResponse.json({ error: "File is too big to upload this way. Use the Gallery page for large photos and videos." }, { status: 413 });
-      }
-      const url = await uploadToCloudinary(file, type === "video");
-      return NextResponse.json({ url, type });
-    }
-
-    if (process.env.VERCEL) {
-      return NextResponse.json({ error: "Photo storage isn't set up. Add CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET in Vercel → Settings → Environment Variables, then redeploy." }, { status: 503 });
-    }
-
-    // Local development fallback.
-    const dir = path.join(process.cwd(), "public", "uploads");
-    await mkdir(dir, { recursive: true });
-    const name = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}${ext}`;
-    await writeFile(path.join(dir, name), new Uint8Array(await file.arrayBuffer()));
-    return NextResponse.json({ url: `/uploads/${name}`, type });
-  } catch (e: any) {
-    console.error("upload-local failed:", e);
-    return NextResponse.json({ error: e?.message || "Upload failed on the server." }, { status: 500 });
+  const parsed = createSchema.safeParse(await req.json());
+  if (!parsed.success) {
+    return NextResponse.json({ error: zodMessage(parsed.error) || "Invalid media data." }, { status: 400 });
   }
+  const data = parsed.data;
+
+  if (data.source === "youtube") {
+    const id = youtubeId(data.url);
+    if (!id) return NextResponse.json({ error: "That doesn't look like a YouTube link." }, { status: 400 });
+    data.thumbnailUrl = `https://img.youtube.com/vi/${id}/hqdefault.jpg`;
+  }
+
+  await connectDB();
+  const scope = await getScope(guard.auth);
+  const { mainPage, ...fields } = data;
+  // main page = no arena. Only the Backyard (super admin) may post there; with no arena picked it is the default.
+  if (scope.all && (mainPage || !scope.arenaId)) {
+    const media = await Media.create({ ...fields, tournament: fields.tournament || undefined });
+    return NextResponse.json({ media }, { status: 201 });
+  }
+  const target = arenaForCreate(scope);
+  if ("error" in target) return target.error;
+  const media = await Media.create({ ...fields, arena: target.arenaId, tournament: fields.tournament || undefined });
+  return NextResponse.json({ media }, { status: 201 });
 }
 
 export const POST = withBust(_POST);
